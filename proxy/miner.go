@@ -1,0 +1,161 @@
+package proxy
+
+import (
+	"context"
+	"github.com/ethereum/ethash"
+	"github.com/ethereum/go-ethereum/common"
+	"gitlab.com/medevops/eth-pool/util"
+	"log"
+	"math/big"
+	"strconv"
+	"strings"
+)
+
+var hasher = ethash.New()
+var subMiner map[string]*MinerSubInfo
+
+func (s *ProxyServer) processShare(ctx context.Context, login, id, ip string, t *BlockTemplate, params []string) (bool, bool) {
+	nonceHex := params[0]
+	hashNoNonce := params[1]
+	mixDigest := params[2]
+	nonce, _ := strconv.ParseUint(strings.Replace(nonceHex, "0x", "", -1), 16, 64)
+	shareDiff := s.config.Proxy.Difficulty
+	stratumHostname := s.config.Proxy.StratumHostname
+
+	h, ok := t.headers[hashNoNonce]
+	if !ok {
+		log.Printf("Stale share from %v@%v", login, ip)
+		return false, false
+	}
+
+	share := Block{
+		number:      h.height,
+		hashNoNonce: common.HexToHash(hashNoNonce),
+		difficulty:  big.NewInt(shareDiff),
+		nonce:       nonce,
+		mixDigest:   common.HexToHash(mixDigest),
+	}
+
+	block := Block{
+		number:      h.height,
+		hashNoNonce: common.HexToHash(hashNoNonce),
+		difficulty:  h.diff,
+		nonce:       nonce,
+		mixDigest:   common.HexToHash(mixDigest),
+	}
+
+	if !hasher.Verify(share) {
+		return false, false
+	}
+
+	subLogin := login
+	subLogin, count := s.ChoiceSubLogin(ctx, login, ok, subLogin)
+
+	println("subLogin", subLogin, "count", count)
+
+	if hasher.Verify(block) {
+		ok, err := s.rpc().SubmitBlock(params)
+		if err != nil {
+			log.Printf("Block submission failure at height %v for %v: %v", h.height, t.Header, err)
+		} else if !ok {
+			log.Printf("Block rejected at height %v for %v", h.height, t.Header)
+			return false, false
+		} else {
+			s.fetchBlockTemplate()
+
+			exist, err := s.backend.CheckPoWExist(h.height, params)
+			if err != nil {
+				log.Println("Error: duplicate share redis err:", err)
+				return false, false
+			}
+			// Duplicate share, (nonce, powHash, mixDigest) pair exist
+			if exist {
+				return true, false
+			}
+
+			s.db.WriteBlock(ctx, subLogin, id, params, shareDiff, h.diff.Int64(), h.height, s.hashrateExpiration, stratumHostname)
+
+			//log.Printf("[test code] Block rejected at height %v for %v", h.height, t.Header , params[0])
+			exist, err = s.backend.WriteBlock(ctx, subLogin, id, params, shareDiff, h.diff.Int64(), h.height, s.hashrateExpiration, stratumHostname, count)
+			if exist {
+				return true, false
+			}
+			if err != nil {
+				log.Println("Failed to insert block candidate into backend:", err)
+			} else {
+				log.Printf("Inserted block %v to backend", h.height)
+			}
+			log.Printf("Block found by miner %v@%v at height %d nonce %v hashNoNonce %v", login, ip, h.height, params[0], hashNoNonce)
+		}
+	} else {
+		exist, err := s.backend.CheckPoWExist(h.height, params)
+		if err != nil {
+			log.Println("Error: duplicate share redis err:", err)
+			return false, false
+		}
+		// Duplicate share, (nonce, powHash, mixDigest) pair exist
+		if exist {
+			return true, false
+		}
+
+		err = s.db.WriteShare(ctx, subLogin, id, params, shareDiff, h.height, s.hashrateExpiration, stratumHostname)
+		if err != nil {
+			return true, false
+		}
+
+		exist, err = s.backend.WriteShare(subLogin, id, params, shareDiff, h.height, s.hashrateExpiration, stratumHostname, count)
+		if exist {
+			return true, false
+		}
+		if err != nil {
+			log.Println("Failed to insert share data into backend:", err)
+		}
+	}
+	return false, true
+}
+
+func (s *ProxyServer) ChoiceSubLogin(ctx context.Context, login string, ok bool, subLogin string) (string, int) {
+
+	var resultCount = 1
+
+	s.subMinerMu.RLock()
+	minerSubInfo, ok := s.subMiner[login]
+	s.subMinerMu.RUnlock()
+
+	if !ok || minerSubInfo.timeout < util.MakeTimestamp() {
+		// separation work
+		subLogins, subLoginMap := s.db.ChoiceSubMiner(ctx, login)
+		if subLogins == nil {
+			return subLogin, resultCount
+		}
+
+		s.subMinerMu.Lock()
+		if minerSubInfo == nil {
+			minerSubInfo = &MinerSubInfo{
+				login:       login,
+				choice:      0,
+				timeout:     util.MakeTimestamp() + 60*10*1000,
+				subLogins:   subLogins,
+				subLoginMap: subLoginMap,
+			}
+		} else {
+			minerSubInfo.subLogins = subLogins
+			minerSubInfo.subLoginMap = subLoginMap
+			minerSubInfo.timeout = util.MakeTimestamp() + 60*10*1000
+		}
+		s.subMiner[login] = minerSubInfo
+		s.subMinerMu.Unlock()
+	}
+
+	if minerSubInfo.subLogins != nil {
+		s.subMinerMu.Lock()
+		if len(minerSubInfo.subLogins) <= minerSubInfo.choice {
+			minerSubInfo.choice = 0
+		}
+		subLogin = minerSubInfo.subLogins[minerSubInfo.choice]
+		resultCount = minerSubInfo.subLoginMap[subLogin]
+		minerSubInfo.choice++
+		s.subMinerMu.Unlock()
+	}
+	return subLogin, resultCount
+}
